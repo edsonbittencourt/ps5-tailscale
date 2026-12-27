@@ -68,8 +68,11 @@ func (d *daemon) proxyDial(ctx context.Context, network, addr string) (net.Conn,
 	d.mu.Lock()
 	running := d.state == "Running"
 	d.mu.Unlock()
+	if d.gate.isQuiet() {
+		return nil, errNetQuiet
+	}
 	if running && !isLocalDestination(addr) {
-		return d.srv.Dial(ctx, network, addr)
+		return d.currentServer().Dial(ctx, network, addr)
 	}
 	var direct net.Dialer
 	return direct.DialContext(ctx, network, addr)

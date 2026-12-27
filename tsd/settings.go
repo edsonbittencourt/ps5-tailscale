@@ -337,6 +337,7 @@ func (d *daemon) setProxy(addr string) error {
 	if err != nil {
 		return err
 	}
+	ln.gate = d.gate
 	d.mu.Lock()
 	d.proxyLn, d.proxyPort = ln, ln.port()
 	d.mu.Unlock()

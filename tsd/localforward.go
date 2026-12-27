@@ -122,6 +122,8 @@ type forwarder struct {
 	closers  []func()
 	tcpPorts map[uint16]bool
 	udpPorts map[uint16]bool
+	// gate, if set, is handed to the listeners; see quiet.go.
+	gate *netGate
 }
 
 func newForwarder(dial dialFunc, logf func(string, ...any)) *forwarder {
@@ -189,6 +191,7 @@ func (f *forwarder) startTCP(r forwardRule) (stop func(), err error) {
 	if err != nil {
 		return nil, err
 	}
+	ln.gate = f.gate
 	f.tcpPorts[ln.port()] = true
 	go func() {
 		for {
@@ -221,6 +224,7 @@ func (f *forwarder) startUDP(r forwardRule) (stop func(), err error) {
 		listen: func() (net.PacketConn, error) { return net.ListenPacket("udp", r.Listen) },
 		dial:   func(ctx context.Context) (net.Conn, error) { return f.dial(ctx, "udp", r.Target) },
 		logf:   f.logf,
+		gate:   f.gate,
 	})
 	if err != nil {
 		return nil, err

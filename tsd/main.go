@@ -142,6 +142,12 @@ type daemon struct {
 	access     accessCache      // recent decisions about who may connect
 	tailnetWeb *tailnetListener // status page connections arriving over the tailnet
 
+	// gate holds everything that touches the network still while the
+	// console's network is down, as it is around rest mode; see quiet.go.
+	gate *netGate
+	// session is what runs alongside one tsnet.Server; guarded by mu.
+	session *tsSession
+
 	quit     chan struct{}
 	quitOnce sync.Once
 	// removeDataOnExit is set by Uninstall: delete the data directory once
@@ -149,20 +155,22 @@ type daemon struct {
 	removeDataOnExit bool
 }
 
-func (d *daemon) run() error {
-	d.quit = make(chan struct{})
-
-	d.srv = &tsnet.Server{
+// newServer returns a Tailscale server set up from the config, not started.
+func (d *daemon) newServer() *tsnet.Server {
+	d.mu.Lock()
+	cfg := d.cfg
+	d.mu.Unlock()
+	srv := &tsnet.Server{
 		Dir:      filepath.Join(dataDir, "state"),
-		Hostname: d.cfg.Hostname,
-		AuthKey:  d.cfg.AuthKey,
+		Hostname: cfg.Hostname,
+		AuthKey:  cfg.AuthKey,
 		UserLogf: d.tsnetLogf,
 	}
-	if d.cfg.ControlURL != "" {
-		d.srv.ControlURL = d.cfg.ControlURL
+	if cfg.ControlURL != "" {
+		srv.ControlURL = cfg.ControlURL
 	}
-	d.srv.Port = d.cfg.ListenPort
-	if eps := validEndpoints(d.cfg.StaticEndpoints, d.logf); eps != "" {
+	srv.Port = cfg.ListenPort
+	if eps := validEndpoints(cfg.StaticEndpoints, d.logf); eps != "" {
 		// tsnet has no option for this; magicsock reads it once, when it first
 		// works out the endpoints, so it has to be set before Start.
 		os.Setenv("TS_DEBUG_PRETENDPOINT", eps)
@@ -174,19 +182,32 @@ func (d *daemon) run() error {
 	}
 	// Tailscale's own log always goes to the debug log; the main log only
 	// gets it when asked.
-	if d.cfg.Verbose || forceVerbose == "1" {
-		d.srv.Logf = func(format string, args ...any) { d.logf("ts: "+format, args...) }
+	if cfg.Verbose || forceVerbose == "1" {
+		srv.Logf = func(format string, args ...any) { d.logf("ts: "+format, args...) }
 	} else {
-		d.srv.Logf = func(format string, args ...any) { d.debug.Printf("ts: "+format, args...) }
+		srv.Logf = func(format string, args ...any) { d.debug.Printf("ts: "+format, args...) }
 	}
+	return srv
+}
+
+func (d *daemon) run() error {
+	d.quit = make(chan struct{})
+
+	d.gate = newNetGate()
+	if d.dns != nil {
+		d.dns.gate = d.gate
+	}
+	d.srv = d.newServer()
 
 	// The web UI comes up first so that it can show progress and errors even
 	// if Tailscale itself has trouble starting.
 	d.fwd = newForwarder(d.dialTailnet, d.logf)
+	d.fwd.gate = d.gate
 	webLn, err := listenResilient("tcp", d.cfg.WebAddr, d.logf)
 	if err != nil {
 		return fmt.Errorf("web UI: %w", err)
 	}
+	webLn.gate = d.gate
 	webLn.onReopen = d.networkChanged
 	d.webPort = webLn.port()
 	d.tailnetWeb = newTailnetListener()
@@ -215,17 +236,12 @@ func (d *daemon) run() error {
 
 	d.fwd.set(d.localForwardRules())
 
-	d.srv.RegisterFallbackTCPHandler(d.forwardToLocalhost)
-
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	d.udp = &udpExposer{listen: d.srv.ListenPacket, logf: d.logf, targetHost: "127.0.0.1", allow: d.allowedFromAddr}
-	go d.watch(ctx)
-	go d.recoverLogin(ctx)
-	go d.exposeUDP(ctx)
+	d.startSession(ctx)
 	go d.watchForUpdates(ctx)
 	go d.watchKeyExpiry(ctx)
-	go d.collectFiles(ctx)
+	go d.superviseNetwork(ctx)
 
 	sigc := make(chan os.Signal, 1)
 	signal.Notify(sigc, syscall.SIGTERM, syscall.SIGINT)
@@ -241,7 +257,7 @@ func (d *daemon) run() error {
 
 	done := make(chan struct{})
 	go func() {
-		d.srv.Close()
+		d.currentServer().Close()
 		close(done)
 	}()
 	select {
@@ -262,7 +278,10 @@ func (d *daemon) run() error {
 
 // dialTailnet opens a connection through Tailscale.
 func (d *daemon) dialTailnet(ctx context.Context, network, addr string) (net.Conn, error) {
-	return d.srv.Dial(ctx, network, addr)
+	if d.gate.isQuiet() {
+		return nil, errNetQuiet
+	}
+	return d.currentServer().Dial(ctx, network, addr)
 }
 
 // localForwardRules returns the local forwards the config asks for.
@@ -286,7 +305,7 @@ func (d *daemon) networkChanged() {
 	if d.dns != nil {
 		d.dns.reset()
 	}
-	if recent || lc == nil {
+	if recent || lc == nil || d.gate.isQuiet() {
 		return
 	}
 	d.logf("the console's network changed; asking Tailscale to rebind")
@@ -304,7 +323,7 @@ func (d *daemon) networkChanged() {
 // exposeUDP keeps the configured UDP ports listening on the console's tailnet
 // addresses. Those are only known once Tailscale is connected and can change,
 // so they are checked periodically.
-func (d *daemon) exposeUDP(ctx context.Context) {
+func (d *daemon) exposeUDP(ctx context.Context, srv *tsnet.Server, udp *udpExposer) {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -319,14 +338,14 @@ func (d *daemon) exposeUDP(ctx context.Context) {
 		ports = slices.DeleteFunc(ports, d.fwd.listensOnUDP)
 		if running {
 			var addrs []netip.Addr
-			v4, v6 := d.srv.TailscaleIPs()
+			v4, v6 := srv.TailscaleIPs()
 			for _, a := range []netip.Addr{v4, v6} {
 				if a.IsValid() {
 					addrs = append(addrs, a)
 				}
 			}
-			if len(addrs) > 0 {
-				d.udp.update(addrs, ports)
+			if len(addrs) > 0 && ctx.Err() == nil {
+				udp.update(addrs, ports)
 			}
 		}
 		select {
