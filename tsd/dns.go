@@ -38,6 +38,9 @@ type dnsPicker struct {
 	candidates func() []string
 	// probe reports whether a server answers queries.
 	probe func(ctx context.Context, server string) bool
+	// gate, if set, says when the console's network is down. Nothing is
+	// looked up or probed then; see quiet.go.
+	gate *netGate
 
 	mu      sync.Mutex
 	server  string
@@ -103,6 +106,9 @@ func (p *dnsPicker) reset() {
 // dial is the resolver's Dial: whatever address Go wants to ask, the chosen
 // server is asked instead.
 func (p *dnsPicker) dial(ctx context.Context, network, _ string) (net.Conn, error) {
+	if p.gate.isQuiet() {
+		return nil, errNetQuiet
+	}
 	var d net.Dialer
 	return d.DialContext(ctx, network, p.pick(ctx))
 }

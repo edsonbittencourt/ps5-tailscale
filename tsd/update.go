@@ -109,6 +109,12 @@ func (d *daemon) watchForUpdates(ctx context.Context) {
 		case <-timer.C:
 		}
 		timer.Reset(12 * time.Hour)
+		if d.gate.isQuiet() {
+			// The network is down (rest mode); see quiet.go. Timers that
+			// came due while the console slept all fire as it wakes up.
+			timer.Reset(10 * time.Minute)
+			continue
+		}
 
 		d.mu.Lock()
 		enabled := d.cfg.CheckUpdates

@@ -20,10 +20,15 @@ type resilientListener struct {
 	logf    func(format string, args ...any)
 	// onReopen, if set, is called after the socket had to be reopened.
 	onReopen func()
+	// gate, if set, is told when the socket dies because the console's
+	// network went down (errno 163), and the socket is then only reopened
+	// once the gate opens again; see quiet.go.
+	gate *netGate
 
 	mu     sync.Mutex
 	ln     net.Listener
 	closed bool
+	done   chan struct{} // closed by Close
 }
 
 func listenResilient(network, addr string, logf func(string, ...any)) (*resilientListener, error) {
@@ -32,7 +37,7 @@ func listenResilient(network, addr string, logf func(string, ...any)) (*resilien
 		return nil, err
 	}
 	// Remember the concrete address, so that ":0" reopens on the same port.
-	return &resilientListener{network: network, addr: ln.Addr().String(), logf: logf, ln: ln}, nil
+	return &resilientListener{network: network, addr: ln.Addr().String(), logf: logf, ln: ln, done: make(chan struct{})}, nil
 }
 
 func (l *resilientListener) current() (net.Listener, bool) {
@@ -54,16 +59,30 @@ func (l *resilientListener) Accept() (net.Conn, error) {
 		if _, closed := l.current(); closed {
 			return nil, net.ErrClosed
 		}
-		l.logf("listener %s: %v; reopening", l.addr, err)
+		quiet := l.gate != nil && (isNetDown(err) || l.gate.isQuiet())
+		if quiet {
+			// The console is probably going to rest. The dead socket is
+			// left as it is and nothing is opened until the network is back.
+			l.logf("listener %s: %v; waiting for the network", l.addr, err)
+			if isNetDown(err) {
+				l.gate.down("listener " + l.addr + ": " + err.Error())
+			}
+			if !l.gate.wait(l.done) {
+				return nil, net.ErrClosed
+			}
+		} else {
+			l.logf("listener %s: %v; reopening", l.addr, err)
+		}
 		ln.Close()
-		if !l.reopen() {
+		if !l.reopen(!quiet) {
 			return nil, net.ErrClosed
 		}
 	}
 }
 
 // reopen listens again, retrying until it works or the listener is closed.
-func (l *resilientListener) reopen() bool {
+// announce says whether onReopen is to be called.
+func (l *resilientListener) reopen(announce bool) bool {
 	for delay := 250 * time.Millisecond; ; delay = min(2*delay, 5*time.Second) {
 		time.Sleep(delay)
 		if _, closed := l.current(); closed {
@@ -82,7 +101,7 @@ func (l *resilientListener) reopen() bool {
 		l.ln = ln
 		l.mu.Unlock()
 		l.logf("listener %s: reopened", l.addr)
-		if l.onReopen != nil {
+		if announce && l.onReopen != nil {
 			l.onReopen()
 		}
 		return true
@@ -92,6 +111,9 @@ func (l *resilientListener) reopen() bool {
 func (l *resilientListener) Close() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if !l.closed && l.done != nil {
+		close(l.done)
+	}
 	l.closed = true
 	return l.ln.Close()
 }

@@ -44,11 +44,12 @@ type udpExposer struct {
 	// allow, if set, decides which senders are served.
 	allow func(from net.Addr) bool
 
-	mu     sync.Mutex
-	addrs  []netip.Addr
-	ports  []uint16
-	relays []*udpRelay
-	active []uint16
+	mu      sync.Mutex
+	stopped bool
+	addrs   []netip.Addr
+	ports   []uint16
+	relays  []*udpRelay
+	active  []uint16
 }
 
 // update makes ports reachable on addrs, replacing whatever was exposed
@@ -57,6 +58,9 @@ type udpExposer struct {
 func (e *udpExposer) update(addrs []netip.Addr, ports []uint16) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.stopped {
+		return
+	}
 	healthy := !slices.ContainsFunc(e.relays, func(r *udpRelay) bool { return !r.running() })
 	if healthy && slices.Equal(addrs, e.addrs) && slices.Equal(ports, e.ports) {
 		return
@@ -100,6 +104,17 @@ func (e *udpExposer) update(addrs []netip.Addr, ports []uint16) {
 	if len(e.active) > 0 {
 		e.logf("UDP ports reachable from the tailnet: %v", e.active)
 	}
+}
+
+// stop closes every relay for good, for when Tailscale is shut down.
+func (e *udpExposer) stop() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.stopped = true
+	for _, r := range e.relays {
+		r.stop()
+	}
+	e.relays, e.active = nil, nil
 }
 
 // activePorts returns the ports currently exposed.

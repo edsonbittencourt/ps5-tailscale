@@ -32,6 +32,10 @@ type udpRelayConfig struct {
 	// Datagrams from a client it turns down are dropped.
 	allow func(from net.Addr) bool
 	logf  func(format string, args ...any)
+	// gate, if set, is told when the socket dies because the console's
+	// network went down, and the socket is only reopened once the gate
+	// opens again; see quiet.go.
+	gate *netGate
 }
 
 // udpFlow is the relay state for one client address.
@@ -54,7 +58,8 @@ type udpRelay struct {
 	closed bool
 	flows  map[string]*udpFlow
 
-	ended atomic.Bool // the read loop has returned
+	ended atomic.Bool   // the read loop has returned
+	done  chan struct{} // closed by stop
 
 	bufOnce sync.Once // growReadBuffer has logged its outcome
 }
@@ -65,7 +70,7 @@ func startUDPRelay(cfg udpRelayConfig) (*udpRelay, error) {
 	if err != nil {
 		return nil, err
 	}
-	r := &udpRelay{cfg: cfg, sock: sock, flows: map[string]*udpFlow{}}
+	r := &udpRelay{cfg: cfg, sock: sock, flows: map[string]*udpFlow{}, done: make(chan struct{})}
 	go r.readLoop()
 	return r, nil
 }
@@ -76,6 +81,9 @@ func (r *udpRelay) running() bool { return !r.ended.Load() }
 func (r *udpRelay) stop() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if !r.closed {
+		close(r.done)
+	}
 	r.closed = true
 	r.sock.Close()
 }
@@ -106,7 +114,17 @@ func (r *udpRelay) readLoop() {
 				// stopping, for one). There is nothing to reopen.
 				return
 			}
-			r.cfg.logf("%s: %v; reopening", r.cfg.name, err)
+			if r.cfg.gate != nil && (isNetDown(err) || r.cfg.gate.isQuiet()) {
+				r.cfg.logf("%s: %v; waiting for the network", r.cfg.name, err)
+				if isNetDown(err) {
+					r.cfg.gate.down(r.cfg.name + ": " + err.Error())
+				}
+				if !r.cfg.gate.wait(r.done) {
+					return
+				}
+			} else {
+				r.cfg.logf("%s: %v; reopening", r.cfg.name, err)
+			}
 			sock.Close()
 			time.Sleep(time.Second)
 			if reopened, err := r.cfg.listen(); err == nil {
